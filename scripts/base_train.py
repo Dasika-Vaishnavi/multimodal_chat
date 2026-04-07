@@ -33,6 +33,7 @@ from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
+from nanochat.report import WandbLogger, get_gpu_memory_mb, build_wandb_logger
 from scripts.base_eval import evaluate_core
 print_banner()
 
@@ -77,6 +78,12 @@ parser.add_argument("--sample-every", type=int, default=2000, help="sample from 
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
+# W&B
+parser.add_argument("--wandb-project", type=str, default="hpml-nanochat-multimodal", help="W&B project name")
+parser.add_argument("--wandb-tags", type=str, default="", help="Comma-separated W&B tags")
+parser.add_argument("--wandb-notes", type=str, default="", help="W&B run notes")
+parser.add_argument("--log-interval", type=int, default=1, help="Log to W&B every N steps (1 = every step)")
+parser.add_argument("--wandb-disable", action="store_true", help="Disable W&B logging entirely")
 args = parser.parse_args()
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
@@ -95,9 +102,22 @@ else:
     gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/MPS
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 
-# wandb logging init
-use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
+# wandb logging init (rank-0 only, using hpml-nanochat-multimodal project)
+wandb_enabled = args.run != "dummy" and not args.wandb_disable
+wandb_tags = [t.strip() for t in args.wandb_tags.split(",") if t.strip()] if args.wandb_tags else None
+wandb_notes = args.wandb_notes if args.wandb_notes else None
+
+wandb_run = build_wandb_logger(
+    config=user_config,
+    rank=ddp_rank,
+    world_size=ddp_world_size,
+    log_interval=args.log_interval,
+    wandb_run_name=args.run,
+    wandb_tags=wandb_tags,
+    wandb_notes=wandb_notes,
+    wandb_enabled=wandb_enabled,
+    project=args.wandb_project,
+)
 
 # Flash Attention status
 from nanochat.flash_attention import USE_FA3
@@ -427,12 +447,12 @@ while True:
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
-        wandb_run.log({
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "total_training_time": total_training_time,
-            "val/bpb": val_bpb,
-        })
+        wandb_run.set_phase("val")
+        wandb_run.log(
+            step=step,
+            val_loss=val_bpb,
+        )
+        wandb_run.set_phase("train")
         model.train()
 
     # once in a while: estimate the CORE metric (all ranks participate)
@@ -444,12 +464,10 @@ while True:
         with disable_fp8(orig_model):
             results = evaluate_core(orig_model, tokenizer, device, max_per_task=args.core_metric_max_per_task)
         print0(f"Step {step:05d} | CORE metric: {results['core_metric']:.4f}")
-        wandb_run.log({
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "core_metric": results["core_metric"],
-            "centered_results": results["centered_results"],
-        })
+        wandb_run.log(
+            step=step,
+            extra={"eval/core_metric": results["core_metric"]},
+        )
         model.train()
 
     # once in a while: sample from the model (only on master process)
@@ -565,19 +583,26 @@ while True:
         eta_str = ""
     epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
-    if step % 100 == 0:
-        log_data = {
-            "step": step,
-            "total_training_flops": flops_so_far,
-            "total_training_time": total_training_time,
-            "train/loss": debiased_smooth_loss,
-            "train/lrm": lrm,
-            "train/dt": dt,
-            "train/tok_per_sec": tok_per_sec,
-            "train/mfu": mfu,
-            "train/epoch": epoch,
-        }
-        wandb_run.log(log_data)
+    if step % args.log_interval == 0:
+        # Gather GPU memory metrics
+        gpu_allocated_mb, gpu_reserved_mb = 0.0, 0.0
+        if device_type == "cuda":
+            gpu_allocated_mb, gpu_reserved_mb = get_gpu_memory_mb()
+
+        # Compute samples per second
+        samples_per_sec = args.device_batch_size / dt if dt > 0 else 0.0
+
+        wandb_run.log(
+            step=step,
+            train_loss=debiased_smooth_loss,
+            lr=lrm,
+            step_time_ms=dt * 1000,
+            tokens_per_second=tok_per_sec,
+            samples_per_second=samples_per_sec,
+            mfu_pct=mfu,
+            gpu_memory_allocated_mb=gpu_allocated_mb,
+            gpu_memory_reserved_mb=gpu_reserved_mb,
+        )
 
     # state update
     first_step_of_run = (step == 0) or (resuming and step == args.resume_from_step)
@@ -594,10 +619,24 @@ while True:
         gc.collect() # manually collect, just to be safe for very, very long runs
 
 # print a few more stats
-print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
+peak_memory_mb = get_max_memory() / (1024 ** 2)
+print0(f"Peak memory usage: {peak_memory_mb:.2f}MiB")
 print0(f"Total training time: {total_training_time/60:.2f}m")
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
+
+# Log final summary to W&B
+wandb_run.log_summary({
+    "final_val_loss": val_bpb,
+    "min_val_loss": min_val_bpb,
+    "peak_memory_mb": peak_memory_mb,
+    "total_training_time_s": total_training_time,
+    "total_training_tokens": total_tokens,
+    "total_training_flops": flops_so_far,
+    "num_params": num_params,
+    "num_iterations": num_iterations,
+    "mfu_pct_final": mfu,
+})
 
 # Log to report
 from nanochat.report import get_report
@@ -626,5 +665,5 @@ get_report().log(section="Base model training", data=[
 ])
 
 # cleanup
-wandb_run.finish() # wandb run finish
+wandb_run.finish()
 compute_cleanup()

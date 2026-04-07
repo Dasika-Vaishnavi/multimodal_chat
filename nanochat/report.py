@@ -389,9 +389,299 @@ class Report:
         print(f"Reset report and wrote header to {header_file}")
 
 # -----------------------------------------------------------------------------
-# nanochat-specific convenience functions
+# W&B Logging Utilities for HPML Multimodal SLM Training
+# All helpers write only from rank 0 to avoid duplicate logs.
 
-class DummyReport:
+import wandb
+from dataclasses import asdict
+from typing import Optional, Dict, Any, List
+import time
+
+
+class WandbLogger:
+    """
+    Clean W&B logger for HPML training runs.
+
+    Features:
+    - Only logs from rank 0 (DDP-aware)
+    - Logs system metrics (GPU memory, step time)
+    - Logs training and validation metrics
+    - Logs full config on init
+    - Configurable log interval
+
+    Usage:
+        logger = WandbLogger(config=user_config, project="hpml-nanochat-multimodal", ...)
+        logger.log(step=100, train_loss=2.5, lr=0.02)
+        logger.finish()
+    """
+
+    PROJECT_NAME = "hpml-nanochat-multimodal"
+
+    def __init__(
+        self,
+        config: Dict[str, Any],
+        project: Optional[str] = None,
+        name: Optional[str] = None,
+        log_interval: int = 1,
+        enabled: bool = True,
+        rank: int = 0,
+        world_size: int = 1,
+        tags: Optional[List[str]] = None,
+        notes: Optional[str] = None,
+    ):
+        """
+        Args:
+            config: Full run configuration dict (CLI args, model config, etc.)
+            project: W&B project name (default: hpml-nanochat-multimodal)
+            name: W&B run name (optional, W&B auto-generates one)
+            log_interval: Log every N steps (default: 1)
+            enabled: Whether to actually log to W&B (else uses DummyWandb)
+            rank: DDP rank (only rank 0 logs)
+            world_size: DDP world size
+            tags: Optional list of W&B tags
+            notes: Optional W&B run notes
+        """
+        self.enabled = enabled
+        self.rank = rank
+        self.world_size = world_size
+        self.log_interval = log_interval
+        self.is_master = rank == 0
+        self._step = 0
+        self._last_log_time = time.time()
+        self._phase = "train"
+
+        if not self.is_master or not self.enabled:
+            self._run = DummyWandb()
+            return
+
+        # Resolve project name
+        proj = project or self.PROJECT_NAME
+
+        # Filter config of non-serializable items
+        clean_config = self._clean_config(config)
+
+        # Add system info to config
+        clean_config["_system"] = {
+            "hostname": platform.node(),
+            "python_version": platform.python_version(),
+            "torch_version": torch.__version__,
+            "ddp_world_size": world_size,
+        }
+
+        # Init W&B
+        self._run = wandb.init(
+            project=proj,
+            name=name,
+            config=clean_config,
+            tags=tags,
+            notes=notes,
+            settings=wandb.Settings(_disable_stats=True),
+        )
+        print(f"W&B initialized: {self._run.url}")
+
+    @staticmethod
+    def _clean_config(config: Dict[str, Any]) -> Dict[str, Any]:
+        """Remove non-serializable items from config for W&B."""
+        import json
+
+        def _sanitize(obj):
+            if isinstance(obj, dict):
+                return {k: _sanitize(v) for k, v in obj.items()}
+            if isinstance(obj, (list, tuple)):
+                return [_sanitize(v) for v in obj]
+            if isinstance(obj, (int, float, str, bool, type(None))):
+                return obj
+            # Attempt JSON serialization for complex types
+            try:
+                json.dumps(obj)
+                return obj
+            except (TypeError, ValueError):
+                return str(obj)
+
+        return _sanitize(config)
+
+    def set_phase(self, phase: str):
+        """Set training phase prefix for metric keys (e.g., 'train', 'val', 'test')."""
+        self._phase = phase
+
+    def _prefix_key(self, key: str) -> str:
+        """Prefix metric key with phase."""
+        if self._phase == "train":
+            return key
+        return f"{self._phase}/{key}"
+
+    def log(
+        self,
+        step: int,
+        train_loss: Optional[float] = None,
+        val_loss: Optional[float] = None,
+        lr: Optional[float] = None,
+        tokens_per_second: Optional[float] = None,
+        samples_per_second: Optional[float] = None,
+        step_time_ms: Optional[float] = None,
+        gpu_memory_allocated_mb: Optional[float] = None,
+        gpu_memory_reserved_mb: Optional[float] = None,
+        grad_norm: Optional[float] = None,
+        mfu_pct: Optional[float] = None,
+        extra: Optional[Dict[str, float]] = None,
+    ):
+        """
+        Log metrics for the current step.
+
+        Args:
+            step: Current training step
+            train_loss: Training loss for this step
+            val_loss: Validation loss (only set during eval)
+            lr: Current learning rate
+            tokens_per_second: Throughput metric
+            samples_per_second: Throughput metric (batch-level)
+            step_time_ms: Step time in milliseconds
+            gpu_memory_allocated_mb: Current GPU memory allocated
+            gpu_memory_reserved_mb: Peak GPU memory reserved
+            grad_norm: Gradient norm (before clipping)
+            mfu_pct: Model FLOPS utilization percentage
+            extra: Additional metrics to log
+        """
+        if not self.is_master:
+            return
+
+        self._step = step
+
+        metrics = {}
+
+        if train_loss is not None:
+            metrics["train/loss"] = train_loss
+        if val_loss is not None:
+            metrics["val/loss"] = val_loss
+        if lr is not None:
+            metrics["train/lr"] = lr
+        if tokens_per_second is not None:
+            metrics["train/tokens_per_second"] = tokens_per_second
+        if samples_per_second is not None:
+            metrics["train/samples_per_second"] = samples_per_second
+        if step_time_ms is not None:
+            metrics["train/step_time_ms"] = step_time_ms
+        if gpu_memory_allocated_mb is not None:
+            metrics["system/gpu_memory_allocated_mb"] = gpu_memory_allocated_mb
+        if gpu_memory_reserved_mb is not None:
+            metrics["system/gpu_memory_reserved_mb"] = gpu_memory_reserved_mb
+        if grad_norm is not None:
+            metrics["train/grad_norm"] = grad_norm
+        if mfu_pct is not None:
+            metrics["train/mfu_pct"] = mfu_pct
+
+        if extra:
+            for k, v in extra.items():
+                metrics[k] = v
+
+        if metrics:
+            self._run.log(metrics, step=step)
+
+    def log_summary(self, metrics: Dict[str, Any]):
+        """Log final summary metrics (run after training)."""
+        if not self.is_master:
+            return
+        for key, value in metrics.items():
+            self._run.summary[key] = value
+
+    def finish(self):
+        """Finish the W&B run."""
+        if self.is_master:
+            self._run.finish()
+
+    def watch(self, model):
+        """Call wandb.watch on the model (only on master)."""
+        if self.is_master:
+            self._run.watch(model)
+
+
+def get_gpu_memory_mb(device: str = "cuda") -> tuple:
+    """
+    Get current GPU memory allocated and reserved (MB).
+
+    Returns:
+        (allocated_mb, reserved_mb) tuple
+    """
+    if not torch.cuda.is_available():
+        return 0.0, 0.0
+
+    allocated = torch.cuda.memory_allocated(device) / (1024 ** 2)
+    reserved = torch.cuda.memory_reserved(device) / (1024 ** 2)
+    return allocated, reserved
+
+
+def get_grad_norm(model, world_size: int = 1) -> float:
+    """Compute total gradient norm across all model parameters."""
+    total_norm = 0.0
+    for p in model.parameters():
+        if p.grad is not None:
+            param_norm = p.grad.data.norm(2)
+            total_norm += param_norm.item() ** 2
+    total_norm = total_norm ** 0.5
+    if world_size > 1:
+        import torch.distributed as dist
+        dist.all_reduce(total_norm, op=dist.ReduceOp.SUM)
+        total_norm = total_norm / world_size
+    return total_norm
+
+
+class DummyWandb:
+    """Dummy W&B logger for non-master ranks or when disabled."""
+
+    def __init__(self, *args, **kwargs):
+        self.summary = {}
+
+    def log(self, *args, **kwargs):
+        pass
+
+    def finish(self):
+        pass
+
+    def watch(self, *args, **kwargs):
+        pass
+
+
+def build_wandb_logger(
+    config: Dict[str, Any],
+    rank: int = 0,
+    world_size: int = 1,
+    log_interval: int = 1,
+    wandb_run_name: Optional[str] = None,
+    wandb_tags: Optional[List[str]] = None,
+    wandb_notes: Optional[str] = None,
+    wandb_enabled: bool = True,
+    project: Optional[str] = None,
+) -> WandbLogger:
+    """
+    Convenience factory to build a WandbLogger.
+
+    Checks DDP rank and only initializes on rank 0.
+
+    Args:
+        config: Full run configuration (CLI args + model config dict)
+        rank: DDP rank
+        world_size: DDP world size
+        log_interval: Log every N steps
+        wandb_run_name: Optional W&B run name
+        wandb_tags: Optional W&B tags
+        wandb_notes: Optional W&B run notes
+        wandb_enabled: Whether to enable W&B (False = DummyWandb)
+        project: W&B project name
+
+    Returns:
+        WandbLogger (or DummyWandb on non-master ranks)
+    """
+    return WandbLogger(
+        config=config,
+        project=project,
+        name=wandb_run_name,
+        log_interval=log_interval,
+        enabled=wandb_enabled,
+        rank=rank,
+        world_size=world_size,
+        tags=wandb_tags,
+        notes=wandb_notes,
+    )
     def log(self, *args, **kwargs):
         pass
     def reset(self, *args, **kwargs):

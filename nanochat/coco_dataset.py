@@ -12,11 +12,12 @@ from pathlib import Path
 
 import torch
 from torch.utils.data import Dataset, DataLoader
+from torch.utils.data.distributed import DistributedSampler
 from datasets import load_dataset
 import tiktoken
 from tqdm import tqdm
 
-from nanochat.common import get_base_dir
+from nanochat.common import get_base_dir, is_ddp_requested
 
 # -----------------------------------------------------------------------------
 # Dataset configuration
@@ -145,7 +146,9 @@ def create_dataloader(
     shuffle=True,
     num_workers=4,
     pin_memory=True,
-    drop_last=True
+    drop_last=True,
+    ddp_rank=0,
+    ddp_world_size=1,
 ):
     """
     Create a DataLoader for the COCO captions dataset.
@@ -153,14 +156,29 @@ def create_dataloader(
     Args:
         dataset: COCOCaptionsDataset instance
         batch_size: batch size
-        shuffle: whether to shuffle data
+        shuffle: whether to shuffle data (ignored when DDP is active)
         num_workers: number of worker processes for data loading
         pin_memory: pin memory for faster GPU transfer
         drop_last: drop last incomplete batch
+        ddp_rank: current DDP rank (default 0, no DDP)
+        ddp_world_size: total number of DDP processes (default 1, no DDP)
 
     Returns:
         DataLoader instance
     """
+    # Use DistributedSampler when running under torchrun
+    sampler = None
+    if is_ddp_requested():
+        sampler = DistributedSampler(
+            dataset,
+            num_replicas=ddp_world_size,
+            rank=ddp_rank,
+            shuffle=shuffle,
+            drop_last=drop_last,
+        )
+        # Shuffle is controlled by sampler in DDP mode
+        shuffle = False
+
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -168,7 +186,8 @@ def create_dataloader(
         num_workers=num_workers,
         pin_memory=pin_memory,
         collate_fn=collate_fn,
-        drop_last=drop_last
+        drop_last=drop_last,
+        sampler=sampler,
     )
 
 
@@ -245,13 +264,22 @@ def get_coco_data_loader(
     # Print stats
     print_dataset_stats(dataset, tokenizer)
 
+    # Auto-detect DDP settings
+    ddp_rank = 0
+    ddp_world_size = 1
+    if is_ddp_requested():
+        ddp_rank = int(os.environ.get("RANK", 0))
+        ddp_world_size = int(os.environ.get("WORLD_SIZE", 1))
+
     # Create dataloader
     dataloader = create_dataloader(
         dataset,
         batch_size=batch_size,
         shuffle=shuffle,
         num_workers=num_workers,
-        pin_memory=True
+        pin_memory=True,
+        ddp_rank=ddp_rank,
+        ddp_world_size=ddp_world_size,
     )
 
     return dataloader, dataset

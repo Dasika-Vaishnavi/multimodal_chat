@@ -6,9 +6,11 @@ import os
 import re
 import logging
 import urllib.request
+import math
 import torch
 import torch.distributed as dist
 from filelock import FileLock
+from dataclasses import dataclass, field
 
 # The dtype used for compute (matmuls, activations). Master weights stay fp32 for optimizer precision.
 # Linear layers cast their weights to this dtype in forward, replacing torch.amp.autocast.
@@ -195,6 +197,11 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
     # Distributed setup: Distributed Data Parallel (DDP), optional, and requires CUDA
     is_ddp_requested, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     if is_ddp_requested and device_type == "cuda":
+        # Set NCCL env vars for reliable multi-node training
+        if "NCCL_DEBUG" not in os.environ:
+            os.environ["NCCL_DEBUG"] = "WARN"
+        if "NCCL_SOCKET_IFNAME" not in os.environ:
+            os.environ["NCCL_SOCKET_IFNAME"] = "^lo,docker0"
         device = torch.device("cuda", ddp_local_rank)
         torch.cuda.set_device(device)  # make "cuda" default to this device
         dist.init_process_group(backend="nccl", device_id=device)
@@ -276,3 +283,163 @@ def get_peak_flops(device_name: str) -> float:
     # Unknown GPU - return inf so MFU shows as 0% rather than a wrong guess
     logger.warning(f"Peak flops undefined for: {device_name}, MFU will show as 0%")
     return float('inf')
+
+
+# -----------------------------------------------------------------------------
+# Training Hyperparameters for Multimodal SLM Training
+# These defaults are used in base_train_multimodal.py
+
+@dataclass
+class TrainConfig:
+    """Training hyperparameters for multimodal SLM pretraining on COCO captions."""
+
+    # Model (GPT config is set separately; see nanochat.gpt.GPTConfig)
+    model_config_name: str = "small"  # "small", "tiny", or "mini"
+
+    # Data
+    dataset_name: str = "yerevann/coco-karpathy"
+    dataset_split: str = "train"
+    val_split: str = "validation"
+    max_seq_len: int = 512
+    max_length: int = 512  # caption truncation length
+
+    # Batch & Accumulation
+    device_batch_size: int = 8
+    grad_accum_steps: int = 1
+    total_batch_size: int = -1  # -1 = auto from device_batch_size * grad_accum_steps
+
+    # Optimizer (MuonAdamW)
+    matrix_lr: float = 0.02
+    embedding_lr: float = 0.3
+    unembedding_lr: float = 0.008
+    weight_decay: float = 0.28
+    scalar_lr: float = 0.5
+    warmup_steps: int = 40
+    warmdown_ratio: float = 0.65
+    final_lr_frac: float = 0.05
+    beta1: float = 0.8
+    beta2_mixed: float = 0.96
+    beta2_scalar: float = 0.95
+    eps: float = 1e-10
+
+    # Training horizon
+    num_iterations: int = -1  # -1 = calculate from tokens:param ratio
+    target_param_data_ratio: float = 20.0  # Chinchilla-optimal ratio
+    max_train_iters: int = 10000  # cap when auto-calculating
+
+    # Evaluation & Logging
+    eval_every: int = 500
+    sample_every: int = 2000
+    save_every: int = -1  # -1 = only at end
+    wandb_run: str = "dummy"  # "dummy" disables wandb
+
+    # Checkpointing
+    checkpoint_dir: str = "checkpoints"
+    resume_from_step: int = -1
+
+    # Device
+    device_type: str = ""  # "" = auto-detect
+
+    def resolve_batch_size(self, world_size: int = 1) -> int:
+        """Compute total_batch_size = device_batch_size * grad_accum_steps * world_size."""
+        if self.total_batch_size > 0:
+            return self.total_batch_size
+        return self.device_batch_size * self.grad_accum_steps * world_size
+
+    def resolve_num_iterations(self, num_params: int, num_scaling_params: int) -> int:
+        """Resolve number of training iterations from ratio or explicit value."""
+        if self.num_iterations > 0:
+            return self.num_iterations
+        target_tokens = int(self.target_param_data_ratio * num_scaling_params)
+        total_batch = self.resolve_batch_size()
+        iters = max(1, target_tokens // total_batch)
+        return min(iters, self.max_train_iters)
+
+
+@dataclass
+class DistributedConfig:
+    """Distributed training configuration, auto-detected from torchrun env."""
+
+    enabled: bool = False
+    rank: int = 0
+    local_rank: int = 0
+    world_size: int = 1
+    backend: str = "nccl"
+    master_addr: str = "127.0.0.1"
+    master_port: int = 29500
+
+    @classmethod
+    def auto(cls) -> "DistributedConfig":
+        """Detect DDP settings from torchrun environment variables."""
+        if is_ddp_requested():
+            return cls(
+                enabled=True,
+                rank=int(os.environ["RANK"]),
+                local_rank=int(os.environ["LOCAL_RANK"]),
+                world_size=int(os.environ["WORLD_SIZE"]),
+                master_addr=os.environ.get("MASTER_ADDR", "127.0.0.1"),
+                master_port=int(os.environ.get("MASTER_PORT", "29500")),
+            )
+        return cls()
+
+    def __post_init__(self):
+        self.is_master = self.rank == 0
+
+
+def wrap_model_for_ddp(model, local_rank: int = None):
+    """
+    Wrap model with PyTorch DDP using NCCL backend.
+    Returns the (possibly wrapped) model. Does nothing in single-GPU mode.
+
+    Uses find_unused_parameters=False for efficiency; all nanochat parameters
+    are used in the forward pass.
+    """
+    if not is_ddp_requested():
+        return model
+
+    if local_rank is None:
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+
+    device = torch.device("cuda", local_rank)
+    torch.cuda.set_device(device)
+    model = model.to(device)
+
+    # NCCL is fastest for multi-GPU on CUDA
+    model = torch.nn.parallel.DistributedDataParallel(
+        model,
+        device_ids=[local_rank],
+        output_device=local_rank,
+        find_unused_parameters=False,
+    )
+    return model
+
+
+def reduce_tensor(tensor, world_size: int):
+    """All-reduce a scalar tensor across all ranks (sum, then average)."""
+    if world_size == 1:
+        return tensor
+    rt = tensor.clone()
+    dist.all_reduce(rt, op=dist.ReduceOp.SUM)
+    rt.div_(world_size)
+    return rt
+
+
+def gather_tensor(tensor, dst_rank: int = 0):
+    """Gather tensors from all ranks to destination rank. Returns list on dst, None elsewhere."""
+    if not is_ddp_requested():
+        return tensor
+
+    world_size = get_dist_info()[3]
+    if world_size == 1:
+        return tensor
+
+    # Gather to dst_rank
+    gathered = [torch.zeros_like(tensor) for _ in range(world_size)]
+    dist.all_gather(gathered, tensor)
+    return gathered
+
+
+def ddp_barrier():
+    """Synchronize all ranks. No-op if not in DDP mode."""
+    if is_ddp_initialized():
+        dist.barrier()
